@@ -57,7 +57,7 @@
   <h1>SPACE PANIC - JS EDITION</h1>
   <div class="hud" id="hud"></div>
   <canvas id="gameCanvas" width="640" height="400"></canvas>
-  <div class="inst" id="inst">移動: ←→ / 梯子: ↑↓ / 掘る: Space / 踏みつけ: ↓</div>
+  <div class="inst" id="inst">移動: ←→ / 梯子: ↑↓ / 穴掘り: Z / スコップ攻撃: X</div>
 
   <script>
     const canvas = document.getElementById("gameCanvas");
@@ -89,12 +89,11 @@
 
       const cssWidth = Math.floor(LOGICAL_WIDTH * scale);
       const cssHeight = Math.floor(LOGICAL_HEIGHT * scale);
-      const dpr = window.devicePixelRatio || 1;
 
       canvas.style.width = `${cssWidth}px`;
       canvas.style.height = `${cssHeight}px`;
-      canvas.width = Math.max(1, Math.floor(cssWidth * dpr));
-      canvas.height = Math.max(1, Math.floor(cssHeight * dpr));
+      canvas.width = 640;
+      canvas.height = 400;
       screenCtx.imageSmoothingEnabled = false;
       hud.style.width = `${cssWidth}px`;
       inst.style.width = `${cssWidth}px`;
@@ -106,6 +105,9 @@
     const CHIP_H = 2;
     // プレイヤーと敵の座標は論理マップの1セル（2ドット）単位で更新する。
     const MOVE_UNIT = CHIP_W;
+    const PLAYER_FALL_STEP = 4;
+    const ENEMY_FALL_STEP = 8;
+    const DIG_STAGES = 4;
     const COLS = LOGICAL_WIDTH / CHIP_W;
     const ROWS = LOGICAL_HEIGHT / CHIP_H;
     const MAP_EMPTY = 0;
@@ -124,10 +126,12 @@
       moveSpeed: 18,
       climbSpeed: 16,
       digDuration: 0.35,
+      shovelDuration: 0.25,
       holeOpenTime: 4.0,
       holeCloseTime: 1.0,
       enemySpeed: 12,
       enemyTrapTime: 3.5,
+      oxygenMax: 60,
     };
 
     const COLORS = ["black", "blue", "red", "purple", "lime", "aqua", "yellow", "white"];
@@ -280,6 +284,18 @@
       ],
     };
 
+    // プレイヤーを頭・体・手・足のスプライトデータとして分割する。
+    const PLAYER_PARTS = {
+      head: SPRITES.player.map((frame) => frame.filter((cell) => cell.y <= 4)),
+      body: SPRITES.player.map((frame) => frame.filter((cell) =>
+        cell.y >= 5 && cell.y <= 8 && cell.x >= 3 && cell.x <= 5
+      )),
+      hands: SPRITES.player.map((frame) => frame.filter((cell) =>
+        cell.y >= 5 && cell.y <= 8 && (cell.x < 3 || cell.x > 5)
+      )),
+      feet: SPRITES.player.map((frame) => frame.filter((cell) => cell.y >= 9)),
+    };
+
     // 同じスプライトの横幅を毎回走査しないように保持する。
     const spriteWidths = new WeakMap();
 
@@ -293,13 +309,37 @@
     }
 
     // ピクセル定義されたスプライトを指定位置に描画する。
-    function drawSprite(sprite, x, y, flipX = false) {
-      const spriteWidth = getSpriteWidth(sprite);
+    function drawSprite(sprite, x, y, flipX = false, flipWidth = getSpriteWidth(sprite)) {
       for (const cell of sprite) {
-        const dx = flipX ? spriteWidth - 1 - cell.x : cell.x;
+        const dx = flipX ? flipWidth - 1 - cell.x : cell.x;
         ctx.fillStyle = COLORS[cell.colorCode];
         ctx.fillRect(x + dx, y + cell.y, 1, 1);
       }
+    }
+
+    // 移動の位相から各部位に使うスプライトと上下位置を計算する。
+    function getPlayerWalkPose(animation) {
+      const step = (Math.floor(animation) % 8 + 8) % 8;
+      const handPhase = [0, 1, 2, 1, 0, 2, 1, 0];
+      const feetPhase = [0, 1, 2, 0, 2, 1, 0, 1];
+
+      return {
+        head: 0,
+        body: step === 2 || step === 3 || step === 6 || step === 7 ? 1 : step === 4 || step === 5 ? 2 : 0,
+        hands: handPhase[step],
+        feet: feetPhase[step],
+        headY: step === 1 || step === 5 ? 1 : 0,
+      };
+    }
+
+    // 計算した姿勢を部位ごとに描画し、同じ基準幅で左右反転する。
+    function drawPlayerWalkFrame(animation, x, y, flipX) {
+      const pose = getPlayerWalkPose(animation);
+      ["feet", "body", "hands", "head"].forEach((part) => {
+        const partSprite = PLAYER_PARTS[part][pose[part]];
+        const partY = part === "head" ? y + pose.headY : y;
+        drawSprite(partSprite, x, partY, flipX, 8);
+      });
     }
 
     // 梯子を配置するチップ列をランダムに選ぶ。
@@ -309,12 +349,16 @@
     }
 
     const KEYS = new Set();
-    const CONTROL_KEYS = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "];
+    const CONTROL_KEYS = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "z", "Z", "x", "X"];
     let lastHudText = "";
+    let digRequested = 0;
+    let attackRequested = false;
 
     window.addEventListener("keydown", (e) => {
       KEYS.add(e.key);
       if (CONTROL_KEYS.includes(e.key)) e.preventDefault();
+      if (!e.repeat && (e.key === "z" || e.key === "Z")) digRequested = state.player ? state.player.facing : 1;
+      if (!e.repeat && (e.key === "x" || e.key === "X")) attackRequested = true;
       if (!e.repeat && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && state.player) {
         if (state.player.blockedMoveKey === e.key) state.player.blockedMoveKey = null;
         state.player.moveCommand = e.key;
@@ -365,6 +409,8 @@
       score: 0,
       lives: 3,
       stage: 1,
+      oxygenRemaining: CONFIG.oxygenMax,
+      oxygenMax: CONFIG.oxygenMax,
       map: makeStageMap(),
       holes: [],
       player: null,
@@ -402,6 +448,8 @@
         digging: 0,
         diggingAnimFrame: 0,
         diggingSpriteFrame: 0,
+        shovelAttacking: 0,
+        shovelAnimFrame: 0,
         anim: 0,
         climbAnim: 0,
         moveRemainderX: 0,
@@ -415,16 +463,25 @@
     }
 
     // 敵キャラクターの初期データを作成する。
-    function createEnemy(x, y) {
+    function createEnemy(x, y, type = "normal") {
       return {
         x,
         y,
         w: 8,
         h: 8,
+        type,
         vx: 0,
         vy: 0,
         state: "walk",
         trappedTimer: 0,
+        trappedHole: null,
+        escapeTargetY: null,
+        fallCount: 0,
+        verticalHoleCount: 0,
+        verticalHoleColumn: null,
+        fallTargetY: null,
+        fallHole: null,
+        fallRemainderY: 0,
         anim: 0,
         onLadder: false,
         supportLockRow: null,
@@ -441,6 +498,7 @@
       state.stage = stage;
       state.map = makeStageMap();
       state.holes = [];
+      state.oxygenRemaining = state.oxygenMax;
       resetPlayer();
       spawnEnemies();
       state.mode = "PLAY";
@@ -457,8 +515,13 @@
         { x: 64, y: 8 },
         { x: 72, y: 28 },
         { x: 96, y: 48 },
+        { x: 24, y: 68 },
+        { x: 120, y: 88 },
       ];
-      state.enemies = base.map((p) => createEnemy(p.x, p.y));
+      const enemyCount = Math.min(5, 3 + Math.floor((state.stage - 1) / 2));
+      state.enemies = base.slice(0, enemyCount).map((p, index) =>
+        createEnemy(p.x, p.y, state.stage >= 3 && index === 0 ? "armored" : "normal")
+      );
     }
 
     // スコアや残機を初期化して新しいゲームを開始する。
@@ -482,7 +545,7 @@
         state.enemies = [];
         state.holes = [];
       } else {
-        resetPlayer();
+        resetStage(state.stage);
       }
     }
 
@@ -516,12 +579,37 @@
       return mapValueAt(col, row) === MAP_LADDER;
     }
 
-    // 穴の状態により、その床が通行・着地できない状態か判定する。
-    function floorBlockedByHole(col, row) {
+    // 梯子の幅と、その左右2ピクセル分に掘削対象が重なるか判定する。
+    function digTargetTouchesLadder(col, row, width) {
+      const ladderAtFloorColumn = (ladderCol) =>
+        hasLadderAtCell(ladderCol, row) || hasLadderAtCell(ladderCol, row + 1);
+      const clearanceCells = 1;
+
+      for (let ladderStart = 0; ladderStart < COLS; ladderStart++) {
+        if (!ladderAtFloorColumn(ladderStart) || (ladderStart > 0 && ladderAtFloorColumn(ladderStart - 1))) {
+          continue;
+        }
+
+        let ladderEnd = ladderStart;
+        while (ladderEnd < COLS && ladderAtFloorColumn(ladderEnd)) ladderEnd++;
+
+        const forbiddenStart = ladderStart - clearanceCells;
+        const forbiddenEnd = ladderEnd + clearanceCells;
+        if (col < forbiddenEnd && col + width > forbiddenStart) return true;
+        ladderStart = ladderEnd - 1;
+      }
+
+      return false;
+    }
+
+    // 穴により床として使えないセルか判定する。
+    function floorBlockedAtCell(col, row) {
       const hole = holeAt(col, row);
-      if (!hole) return false;
-      if (hole.phase === "open") return true;
-      if (hole.phase === "closing" && hole.timer >= 0.2) return true;
+      if (hole && (
+        hole.phase === "open"
+        || hole.phase === "occupied"
+        || (hole.phase === "closing" && hole.timer >= 0.2)
+      )) return true;
       return false;
     }
 
@@ -562,33 +650,46 @@
       return leftCol === rightCol ? [leftCol] : [leftCol, rightCol];
     }
 
-    // エンティティが現在の列で梯子に触れているか判定する。
+    // 指定した論理Xが、マップ上の梯子左端Xと完全一致するか判定する。
+    function ladderStartsAtX(x, row) {
+      const col = x / CHIP_W;
+      const ladderWidth = TILE_W / CHIP_W;
+      if (!Number.isInteger(col) || col < 0 || col + ladderWidth > COLS) return false;
+      if (col > 0 && hasLadderAtCell(col - 1, row)) return false;
+      for (let offset = 0; offset < ladderWidth; offset++) {
+        if (!hasLadderAtCell(col + offset, row)) return false;
+      }
+      return true;
+    }
+
+    // エンティティが現在のX位置で梯子に触れているか判定する。
     function entityTouchesLadder(entity) {
-      if (!ladderAligned(entity)) return false;
-      const col = entityColumn(entity);
       const topRow = entityTopRow(entity);
       const bottomRow = entityBottomRow(entity);
       for (let row = topRow; row <= bottomRow; row++) {
-        if (hasLadderAtCell(col, row)) return true;
+        if (ladderStartsAtX(entity.x, row)) return true;
+      }
+      return false;
+    }
+
+    // エンティティが梯子のX位置にいるか、上下の移動範囲を含めて判定する。
+    function entityAtLadderX(entity) {
+      const firstRow = entityTopRow(entity) - 1;
+      const lastRow = entitySupportRow(entity);
+      for (let row = firstRow; row <= lastRow; row++) {
+        if (ladderStartsAtX(entity.x, row)) return true;
       }
       return false;
     }
 
     // エンティティの上方向に登れる梯子があるか判定する。
     function ladderAboveEntity(entity) {
-      if (!ladderAligned(entity)) return false;
-      return hasLadderAtCell(entityColumn(entity), entityTopRow(entity) - 1);
+      return ladderStartsAtX(entity.x, entityTopRow(entity) - 1);
     }
 
     // エンティティの下方向に降りられる梯子があるか判定する。
     function ladderBelowEntity(entity) {
-      if (!ladderAligned(entity)) return false;
-      return hasLadderAtCell(entityColumn(entity), entitySupportRow(entity));
-    }
-
-    // エンティティの左端が梯子の横幅に揃っているか判定する。
-    function ladderAligned(entity) {
-      return isAlignedToGrid(entity.x, TILE_W);
+      return ladderStartsAtX(entity.x, entitySupportRow(entity));
     }
 
     // エンティティの縦位置がチップ境界に揃っているか判定する。
@@ -640,7 +741,7 @@
 
     // 指定セルが穴で塞がれていない、立てる床か判定する。
     function canStandOnCell(col, row) {
-      return hasFloorAtCell(col, row) && !floorBlockedByHole(col, row);
+      return hasFloorAtCell(col, row) && !floorBlockedAtCell(col, row);
     }
 
     // 横移動先のセルへ進入できるか判定する。
@@ -668,7 +769,7 @@
       const onLadder = entity.onLadder && entityTouchesLadder(entity);
       const standing = canStandOnCell(col, supportRow);
       const supportLocked = entity.supportLockRow === supportRow;
-      const canStepSideways = standing || supportLocked;
+      const canStepSideways = standing || (supportLocked && !onLadder);
 
       entity.moveFlags.left = col > 0 && canStepSideways && canMoveHorizontallyIntoCell(col - 1, supportRow);
       entity.moveFlags.right = col < COLS - 1 && canStepSideways && canMoveHorizontallyIntoCell(col + 1, supportRow);
@@ -706,16 +807,31 @@
       }
     }
 
-    // プレイヤーの向いている方向の床に穴を掘る。
-    function digHole() {
+    // プレイヤーの向いている方向に床へ穴を掘る。
+    function digHole(direction = 0) {
       const p = state.player;
       if (!p) return;
       if (p.digging > 0) return;
-      const dir = p.facing;
-      const col = entityColumn(p) + p.w / CHIP_W * (dir > 0 ? 1 : -1);
+      if (p.onLadder || entityAtLadderX(p) || p.moveDistanceRemaining > 0 || p.vy !== 0) return;
+
       const row = entitySupportRow(p);
-      if (!hasFloorAtCell(col, row)) return;
-      if (holeAt(col, row)) return;
+      if (Math.abs(p.y + p.h - row * CHIP_H) >= 0.001 || !supportRowHasFloor(p, row)) return;
+
+      const dir = direction !== 0 ? direction : p.facing;
+      const col = dir > 0
+        ? entityColumn(p) + p.w / CHIP_W
+        : entityColumn(p) - TILE_W / CHIP_W;
+      const width = TILE_W / CHIP_W;
+      const height = TILE_H / CHIP_H;
+      if (row === FLOOR_ROWS[FLOOR_ROWS.length - 1] || digTargetTouchesLadder(col, row, width)) return;
+
+      for (let holeRow = row; holeRow < row + height; holeRow++) {
+        for (let holeCol = col; holeCol < col + width; holeCol++) {
+          if (!inMapBounds(holeCol, holeRow) || !hasFloorAtCell(holeCol, holeRow) || holeAt(holeCol, holeRow)) {
+            return;
+          }
+        }
+      }
 
       p.digging = CONFIG.digDuration;
       p.diggingAnimFrame = 0;
@@ -723,10 +839,11 @@
       state.holes.push({
         col,
         row,
-        width: TILE_W / CHIP_W,
-        height: TILE_H / CHIP_H,
-        timer: CONFIG.holeOpenTime,
-        phase: "open",
+        width,
+        height,
+        digProgress: 0,
+        timer: CONFIG.digDuration / DIG_STAGES,
+        phase: "digging",
       });
     }
 
@@ -734,7 +851,20 @@
     function updateHoles(dt) {
       for (let i = state.holes.length - 1; i >= 0; i--) {
         const h = state.holes[i];
-        if (h.phase === "open") {
+        if (h.phase === "digging") {
+          h.timer -= dt;
+          while (h.phase === "digging" && h.timer <= 0) {
+            h.digProgress += 1;
+            if (h.digProgress >= DIG_STAGES) {
+              h.phase = "open";
+              h.timer = CONFIG.holeOpenTime;
+            } else {
+              h.timer += CONFIG.digDuration / DIG_STAGES;
+            }
+          }
+        } else if (h.phase === "occupied") {
+          h.timer -= dt;
+        } else if (h.phase === "open") {
           h.timer -= dt;
           if (h.timer <= 0) {
             h.phase = "closing";
@@ -766,6 +896,11 @@
 
       player.vx = 0;
       player.vy = 0;
+      const supportRow = entitySupportRow(player);
+      const canMoveHorizontally = !player.onLadder
+        && player.supportLockRow === supportRow
+        && supportRowHasFloor(player, supportRow)
+        && Math.abs(player.y + player.h - supportRow * CHIP_H) < 0.001;
 
       if (direction === "ArrowUp" && player.moveFlags.up) {
         player.onLadder = true;
@@ -773,7 +908,6 @@
         player.ladderEntryFloorRow = null;
         player.vy = -CONFIG.climbSpeed;
       } else if (direction === "ArrowDown" && player.moveFlags.down) {
-        const supportRow = entitySupportRow(player);
         player.ladderEntryFloorRow = player.supportLockRow === supportRow
           && supportRowHasFloor(player, supportRow)
           ? supportRow
@@ -781,11 +915,11 @@
         player.onLadder = true;
         player.supportLockRow = null;
         player.vy = CONFIG.climbSpeed;
-      } else if (direction === "ArrowLeft" && player.moveFlags.left) {
+      } else if (direction === "ArrowLeft" && canMoveHorizontally && player.moveFlags.left) {
         player.onLadder = false;
         lockToSupportRow(player, entitySupportRow(player));
         player.vx = -CONFIG.moveSpeed;
-      } else if (direction === "ArrowRight" && player.moveFlags.right) {
+      } else if (direction === "ArrowRight" && canMoveHorizontally && player.moveFlags.right) {
         player.onLadder = false;
         lockToSupportRow(player, entitySupportRow(player));
         player.vx = CONFIG.moveSpeed;
@@ -923,6 +1057,10 @@
       return frameSequence[Math.floor(animation) % frameSequence.length];
     }
 
+    function getPlayerWalkFrameIndex(animation) {
+      return Math.floor(animation);
+    }
+
     // 敵が移動している間だけモンスタースプライトの歩行フレームを進める。
     function updateEnemyAnimation(enemy, dt) {
       if (enemy.state === "walk" && (Math.abs(enemy.vx) > 1 || Math.abs(enemy.vy) > 1)) {
@@ -964,8 +1102,14 @@
           p.diggingSpriteFrame = 1 - p.diggingSpriteFrame;
         }
       }
+      if (p.shovelAttacking > 0) {
+        p.shovelAttacking = Math.max(0, p.shovelAttacking - dt);
+        p.shovelAnimFrame = (p.shovelAnimFrame + 1) & 3;
+      }
 
-      const command = p.moveDistanceRemaining === 0 ? getPlayerMoveCommand(p) : null;
+      const command = p.moveDistanceRemaining === 0 && p.shovelAttacking === 0
+        ? getPlayerMoveCommand(p)
+        : null;
       if (atDecisionPoint(p) && p.moveDistanceRemaining === 0) p.moveCommand = null;
 
       if (command === "ArrowLeft") p.facing = -1;
@@ -978,9 +1122,9 @@
 
         if (p.moveDistanceRemaining === 0) {
           p.vx = 0;
-          p.vy = 0;
+          if (p.onLadder || p.supportLockRow !== null || feetOnFloor(p)) p.vy = 0;
 
-          if (p.digging === 0) {
+          if (p.digging === 0 && p.shovelAttacking === 0) {
             if (startPlayerMove(p, command)) {
               // 移動開始時の設定は startPlayerMove で完了している。
             } else {
@@ -990,7 +1134,7 @@
                 p.supportLockRow = entitySupportRow(p);
               }
             }
-          } else {
+          } else if (p.digging > 0) {
             p.onLadder = false;
             p.supportLockRow = null;
           }
@@ -1011,10 +1155,10 @@
       moveEntityInUnits(p, "x", p.vx * dt);
       if (p.vy > 0 && !p.onLadder && p.supportLockRow === null) {
         const totalDelta = p.moveRemainderY + p.vy * dt;
-        const steps = Math.trunc(totalDelta / MOVE_UNIT);
-        p.moveRemainderY = totalDelta - steps * MOVE_UNIT;
+        const steps = Math.trunc(totalDelta / PLAYER_FALL_STEP);
+        p.moveRemainderY = totalDelta - steps * PLAYER_FALL_STEP;
         for (let i = 0; i < steps; i++) {
-          const nextY = p.y + MOVE_UNIT;
+          const nextY = p.y + PLAYER_FALL_STEP;
           const landingRow = landingSupportRow(p, nextY);
           if (landingRow !== null) {
             p.y = landingRow * CHIP_H - p.h;
@@ -1075,18 +1219,31 @@
         return;
       }
 
-      const choice = choices[Math.floor(Math.random() * choices.length)];
+      const player = state.player;
+      let choice = choices[Math.floor(Math.random() * choices.length)];
+      if (player) {
+        const playerRow = entitySupportRow(player);
+        const enemyRow = entitySupportRow(enemy);
+        if (enemyRow === playerRow) {
+          const horizontalChoice = player.x < enemy.x ? "left" : "right";
+          if (choices.includes(horizontalChoice)) choice = horizontalChoice;
+        } else if (playerRow < enemyRow && choices.includes("up")) {
+          choice = "up";
+        } else if (playerRow > enemyRow && choices.includes("down")) {
+          choice = "down";
+        }
+      }
       enemy.vx = 0;
       enemy.vy = 0;
 
       if (choice === "left") {
         enemy.onLadder = false;
         lockToSupportRow(enemy, entitySupportRow(enemy));
-        enemy.vx = -CONFIG.enemySpeed;
+        enemy.vx = -CONFIG.enemySpeed * (1 + (state.stage - 1) * 0.08);
       } else if (choice === "right") {
         enemy.onLadder = false;
         lockToSupportRow(enemy, entitySupportRow(enemy));
-        enemy.vx = CONFIG.enemySpeed;
+        enemy.vx = CONFIG.enemySpeed * (1 + (state.stage - 1) * 0.08);
       } else if (choice === "up") {
         enemy.onLadder = true;
         enemy.supportLockRow = null;
@@ -1105,15 +1262,149 @@
       enemy.moveDistanceRemaining = TILE_W;
     }
 
+    // 穴から下方向にある床を調べ、通常敵または強敵の落下先を決定する。
+    function findEnemyFallingTarget(enemy) {
+      const currentRow = entitySupportRow(enemy);
+      const lowerFloorRows = FLOOR_ROWS
+        .filter((row) => row > currentRow)
+        .sort((a, b) => a - b);
+
+      for (const row of lowerFloorRows) {
+        let openHole = null;
+        for (let col = Math.floor(enemy.x / CHIP_W); col < Math.ceil((enemy.x + enemy.w) / CHIP_W); col++) {
+          const hole = holeAt(col, row);
+          if (hole && hole.phase === "open"
+            && (enemy.type !== "armored" || hole.col === enemy.verticalHoleColumn)) {
+            openHole = hole;
+            break;
+          }
+        }
+
+        if (openHole) {
+          if (enemy.type === "armored") {
+            enemy.verticalHoleCount += 1;
+            if (enemy.verticalHoleCount < 2) continue;
+          }
+          return {
+            y: row * CHIP_H - enemy.h + 1,
+            hole: openHole,
+            trapped: true,
+          };
+        }
+
+        return {
+          y: row * CHIP_H - enemy.h,
+          hole: null,
+          trapped: false,
+        };
+      }
+      return null;
+    }
+
+    // 落下中の敵が移動経路上で他の敵に接触した場合、双方を撃破候補へ入れる。
+    function checkFallingEnemyCollision(enemy, nextY, enemyDeaths) {
+      const top = Math.min(enemy.y, nextY);
+      const bottom = Math.max(enemy.y + enemy.h, nextY + enemy.h);
+      for (const other of state.enemies) {
+        if (other === enemy || enemyDeaths.has(other)) continue;
+        const overlapsX = enemy.x < other.x + other.w && enemy.x + enemy.w > other.x;
+        const overlapsY = top < other.y + other.h && bottom > other.y;
+        if (overlapsX && overlapsY) {
+          enemyDeaths.add(enemy);
+          enemyDeaths.add(other);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // 衝突で撃破された敵のスコアを加算し、捕獲穴を閉じる。
+    function resolveEnemyDeaths(enemyDeaths) {
+      if (enemyDeaths.size === 0) return;
+      for (const enemy of enemyDeaths) {
+        state.score += enemyKillScore(enemy);
+        const capturedHole = enemy.trappedHole || enemy.fallHole;
+        if (capturedHole) {
+          capturedHole.phase = "closing";
+          capturedHole.timer = CONFIG.holeCloseTime;
+        }
+      }
+      state.enemies = state.enemies.filter((enemy) => !enemyDeaths.has(enemy));
+    }
+
     // 敵の移動、落下、穴への捕獲状態を更新する。
-    function updateEnemy(enemy, dt) {
+    function updateEnemy(enemy, dt, enemyDeaths) {
+      if (enemyDeaths.has(enemy)) return;
       if (enemy.state === "trapped") {
         enemy.trappedTimer -= dt;
         enemy.vx = 0;
         enemy.vy = 0;
         if (enemy.trappedTimer <= 0) {
-          enemy.state = "walk";
+          enemy.state = "escaping";
+          enemy.escapeTargetY = enemy.y - TILE_H;
         }
+        updateEnemyAnimation(enemy, dt);
+        return;
+      }
+
+      if (enemy.state === "escaping") {
+        enemy.vx = 0;
+        enemy.vy = -CONFIG.climbSpeed * 0.7;
+        moveEntityInUnits(enemy, "y", enemy.vy * dt);
+        if (enemy.escapeTargetY !== null && enemy.y <= enemy.escapeTargetY) {
+          const hole = holeAt(Math.floor((enemy.x + enemy.w / 2) / CHIP_W), entitySupportRow(enemy));
+          if (hole) {
+            hole.phase = "open";
+            hole.timer = 1.0;
+          }
+          enemy.state = "walk";
+          enemy.trappedHole = null;
+          enemy.verticalHoleCount = 0;
+          enemy.verticalHoleColumn = null;
+          enemy.escapeTargetY = null;
+          enemy.onLadder = false;
+          enemy.supportLockRow = entitySupportRow(enemy);
+        }
+        keepInBounds(enemy);
+        updateEnemyAnimation(enemy, dt);
+        return;
+      }
+
+      if (enemy.state === "falling") {
+        enemy.vx = 0;
+        enemy.vy = CONFIG.gravity * 1.2;
+        enemy.onLadder = false;
+        const totalDelta = enemy.fallRemainderY + enemy.vy * dt;
+        const steps = Math.trunc(totalDelta / ENEMY_FALL_STEP);
+        enemy.fallRemainderY = totalDelta - steps * ENEMY_FALL_STEP;
+        for (let i = 0; i < steps; i++) {
+          const nextY = enemy.fallTargetY === null
+            ? enemy.y + ENEMY_FALL_STEP
+            : Math.min(enemy.y + ENEMY_FALL_STEP, enemy.fallTargetY);
+          if (checkFallingEnemyCollision(enemy, nextY, enemyDeaths)) return;
+          enemy.y = nextY;
+          if (enemy.fallTargetY !== null && enemy.y >= enemy.fallTargetY) {
+            enemy.y = enemy.fallTargetY;
+            enemy.vy = 0;
+            enemy.fallTargetY = null;
+            enemy.supportLockRow = entitySupportRow(enemy);
+            enemy.fallRemainderY = 0;
+            if (enemy.fallHole) {
+              enemy.fallHole.phase = "occupied";
+              enemy.state = "trapped";
+              enemy.trappedHole = enemy.fallHole;
+              enemy.trappedTimer = Math.max(1.8, CONFIG.enemyTrapTime - (state.stage - 1) * 0.25);
+            } else {
+              enemy.state = "walk";
+              enemy.verticalHoleCount = 0;
+              enemy.verticalHoleColumn = null;
+            }
+            enemy.fallHole = null;
+            break;
+          }
+        }
+        keepInBounds(enemy);
+        updateEnemyAnimation(enemy, dt);
         return;
       }
 
@@ -1179,43 +1470,84 @@
       const footRow = entitySupportRow(enemy);
       const footCol = Math.floor((enemy.x + enemy.w / 2) / CHIP_W);
       const hole = holeAt(footCol, footRow);
-      if (hole && hole.phase === "open" && enemy.vy >= 0) {
-        enemy.state = "trapped";
-        enemy.trappedTimer = CONFIG.enemyTrapTime;
+      if (hole && hole.phase === "open" && enemy.state === "walk" && enemy.vy >= 0) {
+        let target;
+        if (enemy.type === "armored") {
+          enemy.verticalHoleCount = 0;
+          enemy.verticalHoleColumn = hole.col;
+          target = findEnemyFallingTarget(enemy);
+        } else {
+          target = findEnemyFallingTarget(enemy);
+        }
         enemy.onLadder = false;
         enemy.supportLockRow = null;
-        enemy.y = footRow * CHIP_H - enemy.h + 1;
         enemy.vx = 0;
         enemy.vy = 0;
         enemy.moveDistanceRemaining = 0;
         enemy.moveRemainderX = 0;
         enemy.moveRemainderY = 0;
+        enemy.fallRemainderY = 0;
+        enemy.fallCount += 1;
+        if (target) {
+          enemy.state = "falling";
+          enemy.fallTargetY = target.y;
+          enemy.fallHole = target.hole;
+        } else {
+          enemy.state = "trapped";
+          enemy.trappedTimer = Math.max(1.8, CONFIG.enemyTrapTime - (state.stage - 1) * 0.25);
+          enemy.y = footRow * CHIP_H - enemy.h + 1;
+          hole.phase = "occupied";
+          enemy.trappedHole = hole;
+        }
       }
 
       updateEnemyAnimation(enemy, dt);
       keepInBounds(enemy);
     }
 
-    // 下入力で穴に捕まった敵を踏みつけ、スコア加算と敵削除を行う。
-    function resolveStomp() {
-      const p = state.player;
-      if (!p) return;
-      if (!KEYS.has("ArrowDown")) return;
-
-      const pRow = entitySupportRow(p) - 1;
-      state.enemies = state.enemies.filter((e) => {
-        if (e.state !== "trapped") return true;
-        const eRow = entitySupportRow(e);
-        const overlapsHorizontally = p.x < e.x + e.w && p.x + p.w > e.x;
-        if (overlapsHorizontally && eRow === pRow + 1) {
-          state.score += 200;
-          return false;
-        }
-        return true;
-      });
+    // 敵撃破スコアを種類と落下回数に応じて計算する。
+    function enemyKillScore(enemy) {
+      const typeMultiplier = enemy.type === "armored" ? 2 : 1;
+      return 200 * (enemy.fallCount + 1) * typeMultiplier;
     }
 
-    // プレイヤーと通常状態の敵が接触したか確認する。
+    // Xキーで前方の穴に捕獲された敵をスコップで攻撃する。
+    function shovelAttack() {
+      const p = state.player;
+      if (!p) return;
+      if (p.onLadder || p.moveDistanceRemaining > 0 || p.digging > 0 || p.shovelAttacking > 0) return;
+
+      p.shovelAttacking = CONFIG.shovelDuration;
+      p.shovelAnimFrame = 0;
+      const playerSupportRow = entitySupportRow(p);
+      const playerFront = p.facing > 0 ? p.x + p.w : p.x;
+
+      const hole = state.holes.find((candidate) =>
+        candidate.phase === "occupied"
+        && candidate.row === playerSupportRow
+        && (p.facing > 0
+          ? candidate.col * CHIP_W >= playerFront
+            && candidate.col * CHIP_W <= playerFront + TILE_W
+          : (candidate.col + candidate.width) * CHIP_W <= playerFront
+            && (candidate.col + candidate.width) * CHIP_W >= playerFront - TILE_W)
+      );
+      if (!hole) return;
+
+      const enemy = state.enemies.find((candidate) =>
+        candidate.state === "trapped"
+        && candidate.trappedHole === hole
+        && (candidate.type !== "armored" || candidate.verticalHoleCount >= 2)
+      );
+      if (!enemy) return;
+
+      state.score += enemyKillScore(enemy);
+      state.enemies = state.enemies.filter((candidate) => candidate !== enemy);
+      enemy.trappedHole = null;
+      hole.phase = "closing";
+      hole.timer = CONFIG.holeCloseTime;
+    }
+
+    // プレイヤーと捕獲中ではない敵が接触したか確認する。
     function checkPlayerHit() {
       const p = state.player;
       if (!p) return;
@@ -1232,16 +1564,36 @@
 
     // プレイ中のゲーム状態を1フレーム分更新する。
     function update(dt) {
-      if (state.mode !== "PLAY") return;
+      if (state.mode !== "PLAY") {
+        digRequested = 0;
+        attackRequested = false;
+        return;
+      }
 
-      if (KEYS.has(" ")) digHole();
+      if (digRequested !== 0) {
+        digHole(digRequested);
+        digRequested = 0;
+      }
+      if (attackRequested) {
+        shovelAttack();
+        attackRequested = false;
+      }
+
+      state.oxygenRemaining = Math.max(0, state.oxygenRemaining - dt);
+      if (state.oxygenRemaining === 0) {
+        loseLife();
+        return;
+      }
+
       updateHoles(dt);
       updatePlayer(dt);
 
-      state.enemies.forEach((e) => updateEnemy(e, dt));
-      resolveStomp();
+      const enemyDeaths = new Set();
+      state.enemies.forEach((e) => updateEnemy(e, dt, enemyDeaths));
+      resolveEnemyDeaths(enemyDeaths);
       checkPlayerHit();
 
+      if (state.mode !== "PLAY") return;
       if (state.enemies.length === 0) {
         state.mode = "CLEAR";
         setTimeout(nextStage, 900);
@@ -1262,8 +1614,15 @@
       }
 
       state.holes.forEach((h) => {
-        ctx.fillStyle = h.phase === "closing" ? "#3a2e2e" : "#000";
-        ctx.fillRect(h.col * CHIP_W, h.row * CHIP_H, h.width * CHIP_W, h.height * CHIP_H);
+        const x = h.col * CHIP_W;
+        const y = h.row * CHIP_H;
+        if (h.phase === "digging") {
+          ctx.fillStyle = "#000";
+          ctx.fillRect(x, y, h.width * CHIP_W * h.digProgress / DIG_STAGES, h.height * CHIP_H);
+        } else {
+          ctx.fillStyle = h.phase === "closing" ? "#3a2e2e" : "#000";
+          ctx.fillRect(x, y, h.width * CHIP_W, h.height * CHIP_H);
+        }
       });
     }
 
@@ -1274,14 +1633,16 @@
         const isMoving = p.moveDistanceRemaining > 0;
         if (p.digging > 0) {
           drawSprite(SPRITES.playerDigAction[p.diggingSpriteFrame], Math.round(p.x), Math.round(p.y), p.facing > 0);
+        } else if (p.shovelAttacking > 0) {
+          drawSprite(SPRITES.playerDigAction[p.shovelAnimFrame % SPRITES.playerDigAction.length], Math.round(p.x), Math.round(p.y), p.facing > 0);
         } else if (isMoving && p.onLadder && Math.abs(p.vy) > 1) {
           const frame = getPlayerAnimationFrameIndex(p.climbAnim);
           drawSprite(SPRITES.playerClimb[frame], Math.round(p.x), Math.round(p.y));
         } else {
           const frame = isMoving && !p.onLadder
-            ? getPlayerAnimationFrameIndex(p.anim)
+            ? getPlayerWalkFrameIndex(p.anim)
             : 0;
-          drawSprite(SPRITES.player[frame], Math.round(p.x), Math.round(p.y), p.facing > 0);
+          drawPlayerWalkFrame(frame, Math.round(p.x), Math.round(p.y), p.facing > 0);
         }
       }
 
@@ -1304,13 +1665,17 @@
       }
     }
 
-    // スコア、残機、ステージ番号のHUD表示を更新する。
+    // スコア、残機、ステージ、酸素ゲージをHUDへ表示する。
     function drawHUD() {
-      const hudText = `SCORE ${state.score.toString().padStart(5, "0")}   LIVES ${state.lives}   STAGE ${state.stage}`;
+      const hudText = `SCORE ${state.score.toString().padStart(5, "0")}   LIVES ${state.lives}   STAGE ${state.stage}   O2 ${Math.ceil(state.oxygenRemaining)}`;
       if (hudText !== lastHudText) {
         hud.textContent = hudText;
         lastHudText = hudText;
       }
+      const oxygenRatio = state.oxygenRemaining / state.oxygenMax;
+      const oxygenColor = oxygenRatio <= 0.2 ? "#9b2525" : "#256b3a";
+      const oxygenPercent = Math.round(oxygenRatio * 100);
+      hud.style.background = `linear-gradient(90deg, ${oxygenColor} ${oxygenPercent}%, transparent ${oxygenPercent}%)`;
     }
 
     // ゲーム画面全体を描画し、表示用キャンバスへ拡大転送する。
